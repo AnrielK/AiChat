@@ -27,6 +27,8 @@ struct RetrievalPipeline: ChatProvider {
     let summaryOutline: [String]
     /// Nechat model vybrat kapitolu, ve které se má hledat.
     let sectionRouting: Bool
+    /// Hledat i podle významu (multilingual-e5, `SemanticSearch`). Jen když je model stažený.
+    var semantic = false
 
     /// Kolo se skládaným promptem se posílá jako jednorázové: podklady se vybírají
     /// ke každému dotazu znovu, takže na tenhle prompt se příště nenaváže a KV cache
@@ -69,7 +71,8 @@ struct RetrievalPipeline: ChatProvider {
             cite: settings.local.showSources,
             concise: settings.local.conciseAnswers,
             summaryOutline: settings.local.outline(for: .summarize),
-            sectionRouting: settings.local.sectionRouting
+            sectionRouting: settings.local.sectionRouting,
+            semantic: settings.local.semanticSearch && SemanticSearch.isInstalled
         )
     }
 
@@ -162,6 +165,26 @@ struct RetrievalPipeline: ChatProvider {
         }
 
         var index: DocumentIndex?
+        // Sémantické hledání: vektory kusů podkladu a podobnosti k jednotlivým dotazům.
+        // Dotaz se mezi koly mění, podobnosti se proto pamatují podle jeho textu.
+        var vectors: ChunkEmbeddings?
+        var queryScores: [String: [Float]] = [:]
+        func semanticScores(_ text: String) async -> [Float]? {
+            guard let vectors, !text.isEmpty else { return nil }
+            if let hit = queryScores[text] { return hit }
+            #if canImport(MLXEmbedders)
+            do {
+                let query = try await SemanticEmbedder.shared.embed(query: text)
+                let scores = vectors.similarities(to: query)
+                queryScores[text] = scores
+                return scores.isEmpty ? nil : scores
+            } catch {
+                Self.log.notice("sémantický dotaz selhal: \(error.localizedDescription)")
+            }
+            #endif
+            return nil
+        }
+
         if needsDocument {
             let names = documents.map(\.name).joined(separator: ", ")
             // Velikost kusu se zaokrouhlí, aby se kvůli pár znakům v recapu
@@ -171,6 +194,24 @@ struct RetrievalPipeline: ChatProvider {
             guard !built.isEmpty else {
                 throw ProviderError.engine("Z přiložených souborů se nepodařilo získat žádný text.")
             }
+
+            #if canImport(MLXEmbedders)
+            if semantic {
+                if !(await SemanticEmbedder.shared.hasEmbeddings(for: built)) {
+                    continuation.yield(.status(
+                        "Počítám sémantický index podkladu (\(built.chunks.count.czech("kus", "kusy", "kusů")))…\n"))
+                }
+                do {
+                    vectors = try await SemanticEmbedder.shared.embeddings(for: built)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    Self.log.notice("sémantický index selhal: \(error.localizedDescription)")
+                    continuation.yield(.status(
+                        "Sémantické hledání teď nejde použít (\(error.localizedDescription)), hledám jen podle slov.\n"))
+                }
+            }
+            #endif
 
             // Příloha visí v konverzaci pořád, ale ne každý dotaz se jí týká. Když s ní
             // dotaz nemá společné jediné slovo a ani se na ni neodkazuje, je to běžná
@@ -182,9 +223,12 @@ struct RetrievalPipeline: ChatProvider {
                built.overlap(with: follow) > 0 {
                 searchable = follow
             }
+            // Se sémantickým hledáním rozhoduje i význam: český dotaz nad anglickým
+            // podkladem nemá jediné společné slovo, a přesto se ho týká.
             if factBlocks.isEmpty, !question.isEmpty,
                built.overlap(with: searchable) == 0,
-               !Self.mentionsDocument(question, names: documents.map(\.name)) {
+               !Self.mentionsDocument(question, names: documents.map(\.name)),
+               (await semanticScores(searchable))?.max() ?? 0 < SemanticSearch.relevanceThreshold {
                 for try await event in base.stream(history) { continuation.yield(event) }
                 return
             }
@@ -247,9 +291,11 @@ struct RetrievalPipeline: ChatProvider {
                 }
 
                 // Hledání přes celý dokument je základ – běží vždycky.
+                let scores = await semanticScores(query)
                 if excerpts.isEmpty {
                     excerpts = index.search(
-                        query, characterBudget: excerptBudget, maxChunks: lean ? 3 : 8)
+                        query, characterBudget: excerptBudget, maxChunks: lean ? 3 : 8,
+                        semantic: scores)
                 }
 
                 // Výběr kapitoly je jen nápověda, ne filtr. Model se v ní plete
@@ -262,7 +308,8 @@ struct RetrievalPipeline: ChatProvider {
                 if sectionRouting, !lean, !wantsWholeChapter, round == 1, index.outline.count >= 3,
                    let picked = await cachedSection(for: query, outline: index.outline) {
                     let inSection = index.search(
-                        query, inSection: picked, characterBudget: excerptBudget / 2)
+                        query, inSection: picked, characterBudget: excerptBudget / 2,
+                        semantic: scores)
                     if inSection.isEmpty {
                         // Kapitola dotaz neobsahuje – volba byla nejspíš mimo.
                         continuation.yield(.status(

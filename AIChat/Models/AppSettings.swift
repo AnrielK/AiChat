@@ -197,6 +197,10 @@ struct LocalModelSettings: Codable, Equatable, Sendable {
     /// Stojí jeden krátký průchod (vstup osnova, výstup číslo), zato u dokumentů
     /// s jasnou strukturou – výkazy, smlouvy – trefuje líp než hledání na slovech.
     var sectionRouting = true
+    /// Hledat v přílohách i podle významu (embedding model multilingual-e5, `SemanticSearch`).
+    /// Najde pasáž i bez společných slov – český dotaz nad anglickým dokumentem bez
+    /// překládání. Chce stažený model (1,1 GB) a při hledání ~600 MB RAM navíc.
+    var semanticSearch = false
     /// Nechat model volat nástroje samotného hledání (`AgentPipeline`) místo pevné
     /// pipeline. Přesnější u dotazů, na které heuristika nesedí, ale každý krok je
     /// nový prompt ke zpracování – na telefonu je pět kroků víc než minuta čekání.
@@ -470,6 +474,7 @@ extension LocalModelSettings {
         showSources = other.showSources
         conciseAnswers = other.conciseAnswers
         sectionRouting = other.sectionRouting
+        semanticSearch = other.semanticSearch
         agentTools = other.agentTools
         memoryCapMB = other.memoryCapMB
         recordExpertTrace = other.recordExpertTrace
@@ -568,6 +573,7 @@ extension LocalModelSettings {
         showSources = try container.decodeIfPresent(Bool.self, forKey: .showSources) ?? showSources
         conciseAnswers = try container.decodeIfPresent(Bool.self, forKey: .conciseAnswers) ?? conciseAnswers
         sectionRouting = try container.decodeIfPresent(Bool.self, forKey: .sectionRouting) ?? sectionRouting
+        semanticSearch = try container.decodeIfPresent(Bool.self, forKey: .semanticSearch) ?? semanticSearch
         agentTools = try container.decodeIfPresent(Bool.self, forKey: .agentTools) ?? agentTools
         memoryCapMB = try container.decodeIfPresent(Int.self, forKey: .memoryCapMB) ?? memoryCapMB
     }

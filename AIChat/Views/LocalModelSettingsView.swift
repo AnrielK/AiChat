@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LocalModelSettingsView: View {
     @Environment(SettingsStore.self) private var settings
+    @Environment(ModelManager.self) private var models
     @State private var confirmReset = false
     @State private var confirmPreset = false
     @State private var editedProfile: TaskProfile = .extract
@@ -25,6 +26,42 @@ struct LocalModelSettingsView: View {
     private var isMoE: Bool { modelClass == .ggufMoE }
     /// MoE s experty z úložiště – jen tehdy platí dávka promptu, KV cache pro CPU a předčítání.
     private var isStreaming: Bool { isMoE && settings.local.streamExperts }
+
+    /// Sémantické hledání v přílohách (multilingual-e5). Model se stahuje zvlášť
+    /// a v seznamu chatovacích modelů není, proto vlastní řádky se stažením a smazáním.
+    @ViewBuilder
+    private var semanticSearchRows: some View {
+        @Bindable var settings = settings
+        let downloads = DownloadManager.shared
+        Toggle("Hledat i podle významu", isOn: $settings.local.semanticSearch)
+        if settings.local.semanticSearch {
+            if let embedder = models.embedder {
+                LabeledContent(SemanticSearch.title,
+                               value: ByteCountFormatter.string(fromByteCount: embedder.size, countStyle: .file))
+                Button("Smazat model pro sémantické hledání", role: .destructive) {
+                    settings.local.semanticSearch = false
+                    models.delete(embedder)
+                }
+            } else if let job = downloads.job(for: SemanticSearch.modelID), job.state == .failed {
+                Text(job.errorMessage ?? "Stažení se nepovedlo.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Button("Zkusit stáhnout znovu") { downloads.retry(job) }
+            } else if let job = downloads.job(for: SemanticSearch.modelID) {
+                ProgressView(value: job.state == .installing ? nil : downloads.fraction(job)) {
+                    Text("Stahuji \(SemanticSearch.title)…")
+                }
+            } else {
+                Button("Stáhnout \(SemanticSearch.title) (\(SemanticSearch.sizeLabel))") {
+                    downloads.startMLX(repo: SemanticSearch.repo, title: SemanticSearch.title)
+                }
+                .disabled(downloads.isBusy(SemanticSearch.modelID))
+            }
+            Text("Embedding model multilingual-e5 najde v příloze pasáž i bez společných slov – třeba český dotaz nad anglickým dokumentem, bez překládání. Výsledky se slučují s hledáním podle slov. Index podkladu se počítá jednou (u dlouhého dokumentu desítky sekund), při hledání zabere model asi 600 MB RAM a po minutě a půl nečinnosti se uvolní.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
 
     var body: some View {
         @Bindable var settings = settings
@@ -86,6 +123,7 @@ struct LocalModelSettingsView: View {
                 if !settings.local.agentTools {
                     Toggle("Vybírat kapitolu podle osnovy", isOn: $settings.local.sectionRouting)
                 }
+                semanticSearchRows
                 Toggle("Hledat si nechat řídit modelem", isOn: $settings.local.agentTools)
                 if settings.local.agentTools {
                     Text("Model si sám říká, co chce z přílohy vidět – čísla, celý výkaz, úryvky textu nebo kapitolu – místo pevného postupu. Trefí i dotazy, na které pevné hledání nesedí, ale každý krok je nový prompt ke zpracování: na lokálním modelu to znamená i minutu čekání navíc. Vyplatí se u cloudových modelů a se zapnutým přemýšlením.")

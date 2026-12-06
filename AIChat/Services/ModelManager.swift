@@ -135,6 +135,9 @@ struct CatalogModel: Identifiable, Hashable, Sendable {
 @Observable
 final class ModelManager {
     private(set) var installed: [LocalModelFile] = []
+    /// Embedding model pro sémantické hledání (`SemanticSearch`). Mezi `installed` není –
+    /// odpovídat neumí, tak nepatří do výběru modelů pro chat.
+    private(set) var embedder: LocalModelFile?
     private(set) var isImporting = false
     var lastError: String?
 
@@ -155,8 +158,13 @@ final class ModelManager {
             .filter { $0.pathExtension.lowercased() == "gguf" }
             .map { LocalModelFile(kind: .gguf, url: $0, size: Self.fileSize($0)) }
 
-        let mlxFolders = ((try? fileManager.contentsOfDirectory(at: ModelPaths.mlx, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? [])
+        let allMLX = ((try? fileManager.contentsOfDirectory(at: ModelPaths.mlx, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? [])
             .filter { $0.pathExtension != "partial" && Self.isMLXModel($0) }
+        let mlxFolders = allMLX
+            .filter { !SemanticSearch.isEncoder($0) }
+            .map { LocalModelFile(kind: .mlx, url: $0, size: Self.directorySize($0)) }
+        embedder = allMLX
+            .first { $0.lastPathComponent == SemanticSearch.folderName }
             .map { LocalModelFile(kind: .mlx, url: $0, size: Self.directorySize($0)) }
 
         installed = (ggufs + mlxFolders).sorted {
@@ -176,6 +184,9 @@ final class ModelManager {
         Task {
             await LlamaEngine.shared.unload()
             await MLXEngine.shared.unload()
+            #if canImport(MLXEmbedders)
+            await SemanticEmbedder.shared.unload()
+            #endif
             try? FileManager.default.removeItem(at: model.url)
             refresh()
         }

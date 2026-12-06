@@ -83,9 +83,10 @@ enum Terms {
 ///
 /// Dokument se rozdělí na kapitoly (`DocumentSections`) a ty dál na kusy velikosti
 /// jednoho odstavce až dvou. Hledá se BM25 nad kmeny – stejný algoritmus jako
-/// klasické fulltextové vyhledávače. Žádné embeddingy: druhý model by zabral paměť,
-/// kterou potřebuje ten, co odpovídá, a u dotazů typu „kolik je splatnost faktury“
-/// je shoda na slovech přesnější než na významu.
+/// klasické fulltextové vyhledávače. Embeddingy jsou jen volitelný doplněk
+/// (`SemanticSearch`, multilingual-e5): druhý model zabere paměť, kterou potřebuje ten,
+/// co odpovídá, a u dotazů typu „kolik je splatnost faktury“ je shoda na slovech
+/// přesnější než na významu. Když jsou zapnuté, výsledky obou se slučují (RRF).
 struct DocumentIndex: Sendable {
     let chunks: [IndexedChunk]
     /// Názvy kapitol v pořadí, v jakém jdou za sebou. Posílá se modelu jako osnova,
@@ -95,6 +96,9 @@ struct DocumentIndex: Sendable {
     let characterCount: Int
     /// Jazyk podkladu. Rozhoduje, jestli má smysl dotaz překládat.
     let language: TextLanguage
+    /// Otisk textu kusů – podle něj se poznají spočítané embeddingy (`SemanticEmbedder`).
+    /// Jen v paměti, `Hasher` je mezi spuštěními appky jiný.
+    let fingerprint: Int
 
     /// V kolika kusech se kmen vyskytuje (pro IDF).
     private let frequency: [String: Int]
@@ -168,11 +172,18 @@ struct DocumentIndex: Sendable {
         let average = chunks.isEmpty
             ? 1
             : Double(chunks.reduce(0) { $0 + $1.length }) / Double(chunks.count)
+        var hasher = Hasher()
+        for chunk in chunks {
+            hasher.combine(chunk.source)
+            hasher.combine(chunk.section)
+            hasher.combine(chunk.text)
+        }
         return DocumentIndex(
             chunks: chunks,
             outline: outline,
             characterCount: characters,
             language: TextLanguage.of(chunks.prefix(4).map(\.text).joined(separator: " ")),
+            fingerprint: hasher.finalize(),
             frequency: frequency,
             averageLength: max(1, average)
         )
@@ -255,9 +266,53 @@ struct DocumentIndex: Sendable {
     /// - Parameters:
     ///   - characterBudget: kolik znaků se smí vrátit dohromady
     ///   - maxChunks: strop na počet úryvků, ať výběr nezdrobní na nesouvislé věty
-    func search(_ query: String, characterBudget: Int, maxChunks: Int = 8) -> [IndexedChunk] {
+    ///   - semantic: kosinová podobnost dotazu s každým kusem (`SemanticSearch`), indexovaná
+    ///     jako `chunks`; nil = jen BM25
+    func search(
+        _ query: String, characterBudget: Int, maxChunks: Int = 8, semantic: [Float]? = nil
+    ) -> [IndexedChunk] {
+        guard !chunks.isEmpty, characterBudget > 0 else { return [] }
+        let ranked = rank(query, semantic: semantic, maxChunks: maxChunks)
+        guard !ranked.isEmpty else { return [] }
+
+        var picked: [IndexedChunk] = []
+        var used = 0
+        for chunk in ranked {
+            guard picked.count < maxChunks else { break }
+            let cost = chunk.text.count + 40  // režie hlavičky úryvku
+            guard used + cost <= characterBudget else { continue }
+            used += cost
+            picked.append(chunk)
+        }
+        return Self.merged(picked.sorted { $0.id < $1.id })
+    }
+
+    /// Kusy od nejlepší shody. S embeddingy se pořadí BM25 a sémantické pořadí slučují
+    /// přes Reciprocal Rank Fusion – skóre obou metod nejsou srovnatelná, pořadí ano.
+    /// Ze sémantického pořadí se bere jen pár nejlepších kusů: dál jsou si podobnosti
+    /// u E5 tak blízko, že by do výběru nesly šum.
+    private func rank(_ query: String, semantic: [Float]?, maxChunks: Int) -> [IndexedChunk] {
+        let lexical = bm25(query)
+        guard let semantic, semantic.count == chunks.count else {
+            return lexical.map(\.chunk)
+        }
+        let k = 60.0
+        var fused: [Int: Double] = [:]
+        for (rank, item) in lexical.enumerated() {
+            fused[item.chunk.id, default: 0] += 1 / (k + Double(rank + 1))
+        }
+        let semanticTop = semantic.indices
+            .sorted { semantic[$0] > semantic[$1] }
+            .prefix(max(8, maxChunks * 3))
+        for (rank, id) in semanticTop.enumerated() {
+            fused[id, default: 0] += 1 / (k + Double(rank + 1))
+        }
+        return fused.sorted { $0.value > $1.value }.map { chunks[$0.key] }
+    }
+
+    private func bm25(_ query: String) -> [(chunk: IndexedChunk, score: Double)] {
         let terms = Set(Terms.stems(of: query))
-        guard !terms.isEmpty, !chunks.isEmpty, characterBudget > 0 else { return [] }
+        guard !terms.isEmpty else { return [] }
 
         let total = Double(chunks.count)
         var scored: [(chunk: IndexedChunk, score: Double)] = []
@@ -274,27 +329,17 @@ struct DocumentIndex: Sendable {
             }
             if score > 0 { scored.append((chunk, score)) }
         }
-        guard !scored.isEmpty else { return [] }
-
-        scored.sort { $0.score > $1.score }
-        var picked: [IndexedChunk] = []
-        var used = 0
-        for candidate in scored {
-            guard picked.count < maxChunks else { break }
-            let cost = candidate.chunk.text.count + 40  // režie hlavičky úryvku
-            guard used + cost <= characterBudget else { continue }
-            used += cost
-            picked.append(candidate.chunk)
-        }
-        return Self.merged(picked.sorted { $0.id < $1.id })
+        return scored.sorted { $0.score > $1.score }
     }
 
     /// Hledání omezené na jednu kapitolu. Když v ní nic není, vrátí prázdno –
     /// volající si pak řekne o hledání přes celý dokument.
-    func search(_ query: String, inSection section: String, characterBudget: Int) -> [IndexedChunk] {
+    func search(
+        _ query: String, inSection section: String, characterBudget: Int, semantic: [Float]? = nil
+    ) -> [IndexedChunk] {
         let ids = Set(chunks.filter { $0.section == section }.map(\.id))
         guard !ids.isEmpty else { return [] }
-        return search(query, characterBudget: characterBudget, maxChunks: 8)
+        return search(query, characterBudget: characterBudget, maxChunks: 8, semantic: semantic)
             .filter { ids.contains($0.id) }
     }
 

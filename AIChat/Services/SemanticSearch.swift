@@ -1,10 +1,9 @@
 import Foundation
 
-#if canImport(MLXEmbedders)
+#if canImport(MLX)
 import MLX
 import MLXNN
 import MLXLMCommon
-import MLXEmbedders
 import MLXHuggingFace
 import Tokenizers
 #endif
@@ -40,13 +39,6 @@ enum SemanticSearch {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["model_type"] as? String else { return false }
         return encoderTypes.contains(type.lowercased())
-    }
-
-    /// Už kvantizovaný převod (config.json má klíč `quantization`) se znovu nekvantizuje.
-    static var isQuantized: Bool {
-        guard let data = try? Data(contentsOf: directory.appending(path: "config.json")),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        return json["quantization"] != nil || json["quantization_config"] != nil
     }
 
     private static let encoderTypes: Set<String> = ["xlm-roberta", "roberta", "bert", "distilbert", "nomic_bert"]
@@ -85,10 +77,14 @@ struct ChunkEmbeddings: Sendable {
     }
 }
 
-#if canImport(MLXEmbedders)
+#if canImport(MLX)
 
 /// Načtený embedding model. Drží se jen chvíli po posledním použití – 600 MB v RAM
 /// navíc k modelu, který odpovídá, je na iPhonu znát, a mezi dotazy ho nikdo nepotřebuje.
+///
+/// Načítá se přímo přes MLX, ne přes `MLXEmbedders`: ten typ `xlm-roberta` posílá do
+/// `BertModel` s pozicemi od nuly a vlastní model do něj zapojit nejde
+/// (`EmbeddingModelOutput` nemá veřejný init).
 actor SemanticEmbedder {
     static let shared = SemanticEmbedder()
 
@@ -99,8 +95,8 @@ actor SemanticEmbedder {
     private static let maxTokens = 512
     private static let batchSize = 8
 
-    private var container: EmbedderModelContainer?
-    private var loading: Task<EmbedderModelContainer, Error>?
+    private var model: XLMRobertaEncoder?
+    private var tokenizer: (any MLXLMCommon.Tokenizer)?
     private var idleTask: Task<Void, Never>?
     private var cached: ChunkEmbeddings?
 
@@ -132,43 +128,52 @@ actor SemanticEmbedder {
     func unload() {
         idleTask?.cancel()
         idleTask = nil
-        container = nil
-        loading = nil
+        model = nil
+        tokenizer = nil
         Memory.clearCache()
     }
 
     // MARK: Načtení
 
-    private func model() async throws -> EmbedderModelContainer {
-        if let container { return container }
-        if let loading { return try await loading.value }
+    private func loaded() async throws -> (XLMRobertaEncoder, any MLXLMCommon.Tokenizer) {
+        if let model, let tokenizer { return (model, tokenizer) }
         guard SemanticSearch.isInstalled else {
             throw ProviderError.notConfigured("Model pro sémantické hledání není stažený.")
         }
-        let task = Task<EmbedderModelContainer, Error> {
-            await XLMRobertaEmbedder.register()
-            let loaded = try await EmbedderModelFactory.shared.loadContainer(
-                from: SemanticSearch.directory,
-                using: #huggingFaceTokenizerLoader()
-            )
-            // float16 → 8 bitů: z 1,1 GB na ~600 MB, na pořadí výsledků to znát není.
-            if !SemanticSearch.isQuantized {
-                await loaded.perform { context in
-                    quantize(model: context.model, groupSize: 64, bits: 8)
-                    eval(context.model)
-                }
-            }
-            return loaded
-        }
-        loading = task
+        let directory = SemanticSearch.directory
         do {
-            let loaded = try await task.value
-            container = loaded
-            loading = nil
+            let configData = try Data(contentsOf: directory.appending(path: "config.json"))
+            let config = try JSONDecoder().decode(XLMRobertaEncoder.Configuration.self, from: configData)
+            let encoder = XLMRobertaEncoder(config)
+
+            var weights: [String: MLXArray] = [:]
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "safetensors" }
+            for file in files {
+                weights.merge(try loadArrays(url: file)) { _, new in new }
+            }
+            weights = encoder.sanitize(weights: weights)
+
+            // Už kvantizovaný převod: vrstvy, ke kterým jsou v souboru `scales`, se nejdřív
+            // přepnou na kvantizované, jinak by se váhy do modelu nevešly.
+            if let quantization = config.quantization {
+                quantize(model: encoder, filter: { path, _ in
+                    weights["\(path).scales"] != nil ? (quantization.groupSize, quantization.bits) : nil
+                })
+            }
+            try encoder.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+            // float16 → 8 bitů: z 1,1 GB na ~600 MB, na pořadí výsledků to znát není.
+            if config.quantization == nil {
+                quantize(model: encoder, groupSize: 64, bits: 8)
+            }
+            eval(encoder)
+
+            let tokenizer = try await #huggingFaceTokenizerLoader().load(from: directory)
+            self.model = encoder
+            self.tokenizer = tokenizer
             Self.log.notice("embedding model načten")
-            return loaded
+            return (encoder, tokenizer)
         } catch {
-            loading = nil
             throw ProviderError.engine("Embedding model se nepodařilo načíst: \(error.localizedDescription)")
         }
     }
@@ -187,74 +192,78 @@ actor SemanticEmbedder {
     /// Embeddingy textů: mean pooling přes platné tokeny + L2 normalizace (postup E5).
     private func embed(_ texts: [String]) async throws -> (dimension: Int, vectors: [[Float]]) {
         guard !texts.isEmpty else { return (0, []) }
-        let loaded = try await model()
+        let (model, tokenizer) = try await loaded()
         defer { scheduleUnload() }
 
-        let maxTokens = Self.maxTokens
-        let batchSize = Self.batchSize
-        let result: (Int, [[Float]]) = try await loaded.perform { context in
-            let tokenizer = context.tokenizer
-            let padID = 1  // <pad> u XLM-R
-            let encoded: [[Int]] = texts.map { text in
-                var ids = tokenizer.encode(text: text, addSpecialTokens: true)
-                if ids.count > maxTokens {
-                    // Ořízne se konec textu, koncový token </s> zůstane.
-                    let last = ids.last!
-                    ids = Array(ids.prefix(maxTokens - 1)) + [last]
-                }
-                return ids
+        let padID = model.padTokenID
+        let encoded: [[Int]] = texts.map { text in
+            var ids = tokenizer.encode(text: text, addSpecialTokens: true)
+            if ids.count > Self.maxTokens, let last = ids.last {
+                // Ořízne se konec textu, koncový token </s> zůstane.
+                ids = Array(ids.prefix(Self.maxTokens - 1)) + [last]
             }
-            // Dávky z podobně dlouhých vstupů – méně paddingu, méně počítání.
-            let order = encoded.indices.sorted { encoded[$0].count < encoded[$1].count }
-            var vectors = [[Float]](repeating: [], count: texts.count)
-            var dimension = 0
-
-            for start in stride(from: 0, to: order.count, by: batchSize) {
-                try Task.checkCancellation()
-                let batch = Array(order[start..<min(start + batchSize, order.count)])
-                let length = batch.map { encoded[$0].count }.max() ?? 1
-                var ids: [Int32] = []
-                var mask: [Int32] = []
-                ids.reserveCapacity(batch.count * length)
-                for item in batch {
-                    let row = encoded[item]
-                    ids += row.map(Int32.init) + Array(repeating: Int32(padID), count: length - row.count)
-                    mask += Array(repeating: 1, count: row.count) + Array(repeating: 0, count: length - row.count)
-                }
-                let inputs = MLXArray(ids, [batch.count, length])
-                let attention = MLXArray(mask, [batch.count, length])
-
-                let output = context.model(
-                    inputs, positionIds: nil, tokenTypeIds: MLXArray.zeros(like: inputs),
-                    attentionMask: attention)
-                guard let hidden = output.hiddenStates else { continue }
-                let weights = attention.asType(hidden.dtype).expandedDimensions(axis: -1)
-                let pooled = (hidden * weights).sum(axis: 1) / weights.sum(axis: 1)
-                let normalized = pooled.asType(.float32).l2Normalized()
-                eval(normalized)
-                dimension = normalized.dim(1)
-                let flat = normalized.asArray(Float.self)
-                for (row, item) in batch.enumerated() {
-                    vectors[item] = Array(flat[(row * dimension)..<((row + 1) * dimension)])
-                }
-            }
-            return (dimension, vectors)
+            return ids
         }
-        return result
+        // Dávky z podobně dlouhých vstupů – méně paddingu, méně počítání.
+        let order = encoded.indices.sorted { encoded[$0].count < encoded[$1].count }
+        var vectors = [[Float]](repeating: [], count: texts.count)
+        var dimension = 0
+
+        for start in stride(from: 0, to: order.count, by: Self.batchSize) {
+            try Task.checkCancellation()
+            let batch = Array(order[start..<min(start + Self.batchSize, order.count)])
+            let length = batch.map { encoded[$0].count }.max() ?? 1
+            var ids: [Int32] = []
+            var mask: [Int32] = []
+            ids.reserveCapacity(batch.count * length)
+            for item in batch {
+                let row = encoded[item]
+                let padding = length - row.count
+                ids += row.map(Int32.init) + Array(repeating: Int32(padID), count: padding)
+                mask += Array(repeating: Int32(1), count: row.count) + Array(repeating: Int32(0), count: padding)
+            }
+            let attention = MLXArray(mask, [batch.count, length])
+            let hidden = model(MLXArray(ids, [batch.count, length]), mask: attention)
+
+            let weights = attention.asType(hidden.dtype).expandedDimensions(axis: -1)
+            let pooled = ((hidden * weights).sum(axis: 1) / weights.sum(axis: 1)).asType(.float32)
+            let norm = MLX.sqrt((pooled * pooled).sum(axis: -1, keepDims: true))
+            let normalized = pooled / MLX.maximum(norm, MLXArray(Float(1e-12)))
+            eval(normalized)
+
+            dimension = normalized.dim(1)
+            let flat = normalized.asArray(Float.self)
+            for (row, item) in batch.enumerated() {
+                vectors[item] = Array(flat[(row * dimension)..<((row + 1) * dimension)])
+            }
+        }
+        return (dimension, vectors)
     }
 }
 
 // MARK: - XLM-RoBERTa
 
-/// XLM-RoBERTa jako embedding model.
+/// Kodér XLM-RoBERTa (multilingual-e5). Vrací skryté stavy poslední vrstvy.
 ///
-/// MLXEmbedders typ `xlm-roberta` sice zná, ale posílá ho do obecného `BertModel`, který
-/// čísluje pozice od nuly. RoBERTa je čísluje od `pad_token_id + 1` (tedy od 2) a padding
-/// má pozici 1 – s pozicemi od nuly by každý token dostal poziční embedding o dvě místa
+/// Oproti BERTu jiné číslování pozic: od `pad_token_id + 1` (tedy od 2), padding má
+/// pozici 1. S pozicemi od nuly by každý token dostal poziční embedding o dvě místa
 /// vedle a vektory by se od originálu (sentence-transformers) znatelně lišily.
-/// `BertModel` je `public`, ne `open`, takže se nedá podědit – proto vlastní třída.
-/// Klíče vah jsou stejné jako u `BertModel`, aby šly načíst i jiné převody RoBERTy.
-final class XLMRobertaEmbedder: Module, EmbeddingModel {
+/// Názvy modulů odpovídají `BertModel` z MLXEmbedders, mapování klíčů vah taky.
+final class XLMRobertaEncoder: Module {
+    struct Quantization: Decodable, Sendable {
+        var groupSize = 64
+        var bits = 4
+        enum CodingKeys: String, CodingKey {
+            case groupSize = "group_size"
+            case bits
+        }
+        init(from decoder: Swift.Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            groupSize = try c.decodeIfPresent(Int.self, forKey: .groupSize) ?? groupSize
+            bits = try c.decodeIfPresent(Int.self, forKey: .bits) ?? bits
+        }
+    }
+
     struct Configuration: Decodable, Sendable {
         var hiddenSize = 1024
         var heads = 16
@@ -265,6 +274,7 @@ final class XLMRobertaEmbedder: Module, EmbeddingModel {
         var maxPositionEmbeddings = 514
         var layerNormEps: Float = 1e-5
         var padTokenID = 1
+        var quantization: Quantization?
 
         enum CodingKeys: String, CodingKey {
             case hiddenSize = "hidden_size"
@@ -276,9 +286,10 @@ final class XLMRobertaEmbedder: Module, EmbeddingModel {
             case maxPositionEmbeddings = "max_position_embeddings"
             case layerNormEps = "layer_norm_eps"
             case padTokenID = "pad_token_id"
+            case quantization
         }
 
-        init(from decoder: Decoder) throws {
+        init(from decoder: Swift.Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? hiddenSize
             heads = try c.decodeIfPresent(Int.self, forKey: .heads) ?? heads
@@ -289,6 +300,7 @@ final class XLMRobertaEmbedder: Module, EmbeddingModel {
             maxPositionEmbeddings = try c.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings) ?? maxPositionEmbeddings
             layerNormEps = try c.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? layerNormEps
             padTokenID = try c.decodeIfPresent(Int.self, forKey: .padTokenID) ?? padTokenID
+            quantization = try? c.decodeIfPresent(Quantization.self, forKey: .quantization)
         }
     }
 
@@ -307,10 +319,10 @@ final class XLMRobertaEmbedder: Module, EmbeddingModel {
             _norm.wrappedValue = LayerNorm(dimensions: config.hiddenSize, eps: config.layerNormEps)
         }
 
-        func callAsFunction(_ ids: MLXArray, positions positionIDs: MLXArray, tokenTypes typeIDs: MLXArray?) -> MLXArray {
+        func callAsFunction(_ ids: MLXArray, positionIDs: MLXArray) -> MLXArray {
             var h = words(ids) + positions(positionIDs)
             if let tokenTypes {
-                h = h + tokenTypes(typeIDs ?? MLXArray.zeros(like: ids))
+                h = h + tokenTypes(MLXArray.zeros(like: ids))
             }
             return norm(h)
         }
@@ -348,51 +360,37 @@ final class XLMRobertaEmbedder: Module, EmbeddingModel {
     @ModuleInfo(key: "embeddings") fileprivate var embeddings: Embeddings
     fileprivate let encoder: Encoder
 
-    let vocabularySize: Int
-    private let maxPositions: Int
-    private let padTokenID: Int
-
+    let padTokenID: Int
     /// Pozice jdou od `pad + 1`, takže na tokeny zbývá o dvě míň než velikost tabulky.
-    var maxPositionEmbeddings: Int? { maxPositions - padTokenID - 1 }
-    var poolingStrategy: Pooling.Strategy? { .mean }
+    let maxTokens: Int
 
     init(_ config: Configuration) {
-        vocabularySize = config.vocabularySize
-        maxPositions = config.maxPositionEmbeddings
         padTokenID = config.padTokenID
+        maxTokens = config.maxPositionEmbeddings - config.padTokenID - 1
         _embeddings.wrappedValue = Embeddings(config)
         encoder = Encoder(config)
     }
 
-    func callAsFunction(
-        _ inputs: MLXArray,
-        positionIds: MLXArray?,
-        tokenTypeIds: MLXArray?,
-        attentionMask: MLXArray?
-    ) -> EmbeddingModelOutput {
-        var ids = inputs.ndim == 1 ? inputs.reshaped(1, -1) : inputs
-        var mask = attentionMask.map { $0.ndim == 1 ? $0.reshaped(1, -1) : $0 }
-        var types = tokenTypeIds
-        var positions = positionIds
-        if let limit = maxPositionEmbeddings, ids.dim(1) > limit {
-            ids = ids[0..., ..<limit]
-            mask = mask?[0..., ..<limit]
-            types = types?[0..., ..<limit]
-            positions = positions?[0..., ..<limit]
+    /// - Parameters:
+    ///   - inputs: ID tokenů `[dávka, délka]`
+    ///   - mask: 1 pro platné tokeny, 0 pro padding, stejný tvar jako `inputs`
+    func callAsFunction(_ inputs: MLXArray, mask: MLXArray) -> MLXArray {
+        var ids = inputs
+        var valid = mask.asType(.int32)
+        if ids.dim(1) > maxTokens {
+            ids = ids[0..., ..<maxTokens]
+            valid = valid[0..., ..<maxTokens]
         }
-
         // RoBERTa: pozice = kumulativní počet platných tokenů + pad, padding má pozici pad.
-        let valid = (mask ?? (ids .!= MLXArray(Int32(padTokenID)))).asType(.int32)
-        let positionIDs = positions ?? (MLX.cumsum(valid, axis: 1) * valid + MLXArray(Int32(padTokenID)))
+        let positionIDs = MLX.cumsum(valid, axis: 1) * valid + MLXArray(Int32(padTokenID))
 
-        let hidden0 = embeddings(ids, positions: positionIDs, tokenTypes: types)
+        var h = embeddings(ids, positionIDs: positionIDs)
         // Aditivní maska: 0 pro platné tokeny, −∞ pro padding.
-        let additive = MLX.log(valid.asType(hidden0.dtype)).expandedDimensions(axes: [1, 2])
-        var h = hidden0
+        let additive = MLX.log(valid.asType(h.dtype)).expandedDimensions(axes: [1, 2])
         for layer in encoder.layers {
             h = layer(h, mask: additive)
         }
-        return EmbeddingModelOutput(hiddenStates: h, pooledOutput: nil)
+        return h
     }
 
     /// Klíče z Hugging Face → názvy modulů. Pořadí náhrad je stejné jako v `BertModel`
@@ -423,26 +421,6 @@ final class XLMRobertaEmbedder: Module, EmbeddingModel {
             result[key] = value
         }
         return result
-    }
-
-    // MARK: Registrace
-
-    private static let registration = Registration()
-
-    /// Přepíše výchozí `xlm-roberta` → `BertModel` v registru MLXEmbedders.
-    static func register() async {
-        guard await registration.claim() else { return }
-        await EmbedderTypeRegistry.shared.registerModelType("xlm-roberta") { data in
-            XLMRobertaEmbedder(try JSONDecoder().decode(Configuration.self, from: data))
-        }
-    }
-
-    private actor Registration {
-        private var done = false
-        func claim() -> Bool {
-            defer { done = true }
-            return !done
-        }
     }
 }
 

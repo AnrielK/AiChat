@@ -184,7 +184,7 @@ final class ModelManager {
         Task {
             await LlamaEngine.shared.unload()
             await MLXEngine.shared.unload()
-            #if canImport(MLXEmbedders)
+            #if canImport(MLX)
             await SemanticEmbedder.shared.unload()
             #endif
             try? FileManager.default.removeItem(at: model.url)

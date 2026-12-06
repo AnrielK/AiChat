@@ -1,17 +1,17 @@
 # Sémantické hledání v přílohách (multilingual-e5, MLX)
 
 - Nová volba **Parametry → Hledat i podle významu**: embedding model
-  `mlx-community/multilingual-e5-large-mlx` (XLM-RoBERTa large, 94 jazyků, 1024 dim) přes `MLXEmbedders`.
+  `mlx-community/multilingual-e5-large-mlx` (XLM-RoBERTa large, 94 jazyků, 1024 dim), načítaný přímo přes MLX.
   Stahuje se zvlášť (1,1 GB) přímo z nastavení, v seznamu chatovacích modelů není (kodéry se z něj vyřazují).
-- Vlastní `XLMRobertaEmbedder` místo výchozího `xlm-roberta → BertModel` z MLXEmbedders: RoBERTa čísluje
-  pozice od `pad + 1` (2), `BertModel` od nuly – s ním by vektory neseděly s originálem. Mean pooling přes platné
+- Vlastní `XLMRobertaEncoder` místo `MLXEmbedders` (ten posílá `xlm-roberta` do `BertModel` s pozicemi od nuly,
+  RoBERTa je čísluje od `pad + 1` = 2; vlastní model do něj zapojit nejde – `EmbeddingModelOutput` nemá veřejný init). Mean pooling přes platné
   tokeny + L2 normalizace, předpony `query: ` / `passage: `, vstup oříznutý na 512 tokenů.
 - Při načtení se váhy kvantizují na 8 bitů (~600 MB RAM); model se po 90 s nečinnosti uvolní.
 - `DocumentIndex.search` slučuje BM25 a sémantické pořadí přes Reciprocal Rank Fusion (k = 60). Vektory kusů
   se počítají jednou na podklad (otisk `fingerprint`), na dotaz jeden krátký průchod.
 - `RetrievalPipeline`: dotaz bez společného slova s přílohou se už nepouští rovnou do chatu, když má s nějakým
   kusem kosinovou podobnost ≥ 0,84 – český dotaz nad anglickým 10-K najde pasáž bez překladu přes model.
-- Nová závislost: produkt `MLXEmbedders` z `mlx-swift-lm` (stejný balíček, žádný nový repozitář).
+- Žádná nová závislost: stačí MLX, MLXNN a tokenizér, které appka už má.
 
 # /market-brief – přehled trhu ráno
 

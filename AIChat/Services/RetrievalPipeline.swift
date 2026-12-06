@@ -172,7 +172,7 @@ struct RetrievalPipeline: ChatProvider {
         func semanticScores(_ text: String) async -> [Float]? {
             guard let vectors, !text.isEmpty else { return nil }
             if let hit = queryScores[text] { return hit }
-            #if canImport(MLXEmbedders)
+            #if canImport(MLX)
             do {
                 let query = try await SemanticEmbedder.shared.embed(query: text)
                 let scores = vectors.similarities(to: query)
@@ -195,7 +195,7 @@ struct RetrievalPipeline: ChatProvider {
                 throw ProviderError.engine("Z přiložených souborů se nepodařilo získat žádný text.")
             }
 
-            #if canImport(MLXEmbedders)
+            #if canImport(MLX)
             if semantic {
                 if !(await SemanticEmbedder.shared.hasEmbeddings(for: built)) {
                     continuation.yield(.status(

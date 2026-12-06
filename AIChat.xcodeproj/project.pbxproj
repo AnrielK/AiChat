@@ -11,7 +11,6 @@
 		AC0000000000000000000040 /* MLXLLM in Frameworks */ = {isa = PBXBuildFile; productRef = AC0000000000000000000032 /* MLXLLM */; };
 		AC0000000000000000000041 /* MLXLMCommon in Frameworks */ = {isa = PBXBuildFile; productRef = AC0000000000000000000033 /* MLXLMCommon */; };
 		AC0000000000000000000042 /* MLXHuggingFace in Frameworks */ = {isa = PBXBuildFile; productRef = AC0000000000000000000034 /* MLXHuggingFace */; };
-		AC0000000000000000000047 /* MLXEmbedders in Frameworks */ = {isa = PBXBuildFile; productRef = AC0000000000000000000056 /* MLXEmbedders */; };
 		AC0000000000000000000043 /* Tokenizers in Frameworks */ = {isa = PBXBuildFile; productRef = AC0000000000000000000035 /* Tokenizers */; };
 		AC0000000000000000000044 /* MLX in Frameworks */ = {isa = PBXBuildFile; productRef = AC0000000000000000000036 /* MLX */; };
 		AC0000000000000000000045 /* MLXNN in Frameworks */ = {isa = PBXBuildFile; productRef = AC0000000000000000000038 /* MLXNN */; };
@@ -44,7 +43,6 @@
 				AC0000000000000000000040 /* MLXLLM in Frameworks */,
 				AC0000000000000000000041 /* MLXLMCommon in Frameworks */,
 				AC0000000000000000000042 /* MLXHuggingFace in Frameworks */,
-				AC0000000000000000000047 /* MLXEmbedders in Frameworks */,
 				AC0000000000000000000043 /* Tokenizers in Frameworks */,
 				AC0000000000000000000044 /* MLX in Frameworks */,
 				AC0000000000000000000045 /* MLXNN in Frameworks */,
@@ -100,7 +98,6 @@
 				AC0000000000000000000032 /* MLXLLM */,
 				AC0000000000000000000033 /* MLXLMCommon */,
 				AC0000000000000000000034 /* MLXHuggingFace */,
-				AC0000000000000000000056 /* MLXEmbedders */,
 				AC0000000000000000000035 /* Tokenizers */,
 				AC0000000000000000000036 /* MLX */,
 				AC0000000000000000000038 /* MLXNN */,
@@ -384,11 +381,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AC0000000000000000000030 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
 			productName = MLXHuggingFace;
-		};
-		AC0000000000000000000056 /* MLXEmbedders */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AC0000000000000000000030 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
-			productName = MLXEmbedders;
 		};
 		AC0000000000000000000035 /* Tokenizers */ = {
 			isa = XCSwiftPackageProductDependency;
